@@ -3,7 +3,7 @@
 """Add built-in SUSFS /proc/susfs_hide_modules (hide module names from
 /proc/modules, /proc/kallsyms, /sys/module and hide the control node itself).
 
-Targets Linux 6.1 (GKI android14-6.1) with simonpunk/susfs4ksu v2.4.0 sources
+Targets GKI 5.10/5.15/6.1/6.6/6.12 with simonpunk/susfs4ksu v2.4.0 sources
 already copied/applied into the kernel common tree.  Invoked from apply.sh.
 Idempotent: every edit carries a marker and is skipped when already present.
 """
@@ -335,17 +335,19 @@ def patch_susfs_h(common: Path):
 
 def patch_module_procfs(common: Path):
     p = common / "kernel" / "module" / "procfs.c"
+    if not p.is_file():
+        p = common / "kernel" / "module.c"
     s = read_text(p)
-    if f"{MARK}" in s:
+    if MARK in s:
         return
-    anchor = "#include \"internal.h\"\n"
+    anchor_fn = "static int m_show(struct seq_file *m, void *p)\n"
     decl = (
-        f"\n/* {MARK} */\n"
+        f"/* {MARK} */\n"
         "#ifdef CONFIG_KSU_SUSFS\n"
         "extern bool susfs_is_hidden_module(const char *name);\n"
         "#endif\n"
     )
-    s = replace_once(s, anchor, anchor + decl, "module/procfs.c include anchor")
+    s = replace_once(s, anchor_fn, decl + anchor_fn, "m_show decl anchor")
     old = (
         "\t/* We always ignore unformed modules. */\n"
         "\tif (mod->state == MODULE_STATE_UNFORMED)\n"
@@ -366,14 +368,14 @@ def patch_kallsyms(common: Path):
     s = read_text(p)
     if f"{MARK}" in s:
         return
-    anchor = "#include \"kallsyms_internal.h\"\n"
+    anchor = "static unsigned int kallsyms_expand_symbol(unsigned int off,\n"
     decl = (
-        f"\n/* {MARK} */\n"
+        f"/* {MARK} */\n"
         "#ifdef CONFIG_KSU_SUSFS\n"
         "extern bool susfs_is_hidden_module(const char *name);\n"
         "#endif\n"
     )
-    s = replace_once(s, anchor, anchor + decl, "kernel/kallsyms.c include anchor")
+    s = replace_once(s, anchor, decl + anchor, "kernel/kallsyms.c decl anchor")
     old = (
         "\t/* Some debugging symbols have no name.  Ignore them. */\n"
         "\tif (!iter->name[0])\n"
@@ -416,68 +418,59 @@ def patch_kernfs_dir(common: Path):
     )
     s = replace_once(s, anchor, anchor + helper, "kernfs dir include anchor")
 
-    # revalidate positive dentry
-    old = (
-        "\tkn = kernfs_dentry_node(dentry);\n"
-        "\troot = kernfs_root(kn);\n"
-        "\tdown_read(&root->kernfs_rwsem);\n"
-        "\n"
-        "\t/* The kernfs node has been deactivated */\n"
-        "\tif (!kernfs_active(kn))\n"
-        "\t\tgoto out_bad;\n"
-    )
-    new = (
-        "\tkn = kernfs_dentry_node(dentry);\n"
-        "\troot = kernfs_root(kn);\n"
-        "\tdown_read(&root->kernfs_rwsem);\n"
-        "\n"
-        "#ifdef CONFIG_KSU_SUSFS\n"
+    hook = (
+        "\n#ifdef CONFIG_KSU_SUSFS\n"
         "\tif (susfs_kernfs_hide_module(kn->parent, kn->name))\n"
         "\t\tgoto out_bad;\n"
         "#endif\n"
-        "\n"
-        "\t/* The kernfs node has been deactivated */\n"
-        "\tif (!kernfs_active(kn))\n"
-        "\t\tgoto out_bad;\n"
     )
-    s = replace_once(s, old, new, "kernfs revalidate hook")
+    # 5.10: mutex_lock(&kernfs_mutex); 5.15: kernfs_rwsem(root); 6.x: root->kernfs_rwsem
+    variants = [
+        ("\tkn = kernfs_dentry_node(dentry);\n\tmutex_lock(&kernfs_mutex);\n",
+         "\tkn = kernfs_dentry_node(dentry);\n\tmutex_lock(&kernfs_mutex);\n" + hook,
+         "\t\tmutex_unlock(&kernfs_mutex);\n"),
+        ("\tkn = kernfs_dentry_node(dentry);\n\troot = kernfs_root(kn);\n\tdown_read(kernfs_rwsem(root));\n",
+         "\tkn = kernfs_dentry_node(dentry);\n\troot = kernfs_root(kn);\n\tdown_read(kernfs_rwsem(root));\n" + hook,
+         "\t\tup_read(kernfs_rwsem(root));\n"),
+        ("\tkn = kernfs_dentry_node(dentry);\n\troot = kernfs_root(kn);\n\tdown_read(&root->kernfs_rwsem);\n",
+         "\tkn = kernfs_dentry_node(dentry);\n\troot = kernfs_root(kn);\n\tdown_read(&root->kernfs_rwsem);\n" + hook,
+         "\t\tup_read(&root->kernfs_rwsem);\n"),
+    ]
+    unlock = None
+    for old, new, unlock_expr in variants:
+        n = s.count(old)
+        if n == 1:
+            s = s.replace(old, new, 1)
+            unlock = unlock_expr
+            break
+        if n > 1:
+            die(f"kernfs revalidate variant matched {n} times")
+    if unlock is None:
+        die("kernfs revalidate anchor not found")
 
-    # lookup
-    old = (
-        "\tkn = kernfs_find_ns(parent, dentry->d_name.name, ns);\n"
-        "\t/* attach dentry and inode */\n"
-        "\tif (kn) {\n"
-    )
-    new = (
-        "\tkn = kernfs_find_ns(parent, dentry->d_name.name, ns);\n"
-        "\t/* attach dentry and inode */\n"
-        "\tif (kn) {\n"
+    old_lookup = "\tkn = kernfs_find_ns(parent, dentry->d_name.name, ns);\n"
+    n = s.count(old_lookup)
+    if n != 1:
+        die(f"kernfs lookup anchor matched {n} times")
+    new_lookup = old_lookup + (
         "#ifdef CONFIG_KSU_SUSFS\n"
-        "\t\tif (susfs_kernfs_hide_module(parent, dentry->d_name.name)) {\n"
-        "\t\t\tup_read(&root->kernfs_rwsem);\n"
-        "\t\t\treturn ERR_PTR(-ENOENT);\n"
-        "\t\t}\n"
+        "\tif (kn && susfs_kernfs_hide_module(parent, dentry->d_name.name)) {\n"
+        f"{unlock}"
+        "\t\treturn ERR_PTR(-ENOENT);\n"
+        "\t}\n"
         "#endif\n"
     )
-    s = replace_once(s, old, new, "kernfs lookup hook")
+    s = s.replace(old_lookup, new_lookup, 1)
 
-    # readdir
-    old = (
-        "\t\tconst char *name = pos->name;\n"
-        "\t\tunsigned int type = dt_type(pos);\n"
-        "\t\tint len = strlen(name);\n"
-        "\t\tino_t ino = kernfs_ino(pos);\n"
-        "\n"
+    old_rd = (
         "\t\tctx->pos = pos->hash;\n"
         "\t\tfile->private_data = pos;\n"
         "\t\tkernfs_get(pos);\n"
     )
-    new = (
-        "\t\tconst char *name = pos->name;\n"
-        "\t\tunsigned int type = dt_type(pos);\n"
-        "\t\tint len = strlen(name);\n"
-        "\t\tino_t ino = kernfs_ino(pos);\n"
-        "\n"
+    n = s.count(old_rd)
+    if n != 1:
+        die(f"kernfs readdir anchor matched {n} times")
+    new_rd = (
         "#ifdef CONFIG_KSU_SUSFS\n"
         "\t\tif (susfs_kernfs_hide_module(parent, name)) {\n"
         "\t\t\tctx->pos = pos->hash;\n"
@@ -486,12 +479,9 @@ def patch_kernfs_dir(common: Path):
         "\t\t\tcontinue;\n"
         "\t\t}\n"
         "#endif\n"
-        "\n"
-        "\t\tctx->pos = pos->hash;\n"
-        "\t\tfile->private_data = pos;\n"
-        "\t\tkernfs_get(pos);\n"
+        + old_rd
     )
-    s = replace_once(s, old, new, "kernfs readdir hook")
+    s = s.replace(old_rd, new_rd, 1)
     write_text(p, s)
 
 
@@ -589,7 +579,7 @@ def main():
     patch_kernfs_dir(common)
     patch_proc_generic(common)
     patch_scripts_kallsyms(common)
-    print("[+] SUSFS built-in /proc/susfs_hide_modules applied (6.1)")
+    print("[+] SUSFS built-in /proc/susfs_hide_modules applied")
 
 
 if __name__ == "__main__":
