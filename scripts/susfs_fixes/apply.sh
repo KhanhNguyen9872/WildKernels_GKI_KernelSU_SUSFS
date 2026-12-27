@@ -500,6 +500,19 @@ case "$KERNEL_VERSION" in
       *)
         echo "应用内置 SUSFS proc hide (/proc/susfs_hide_modules)..."
         python3 "$(cd "$(dirname "$0")" && pwd)/susfs_proc_hide.py" "$KERNEL_ROOT/common"
+        if [[ "$KSU_VARIANT" == "Next" ]] && ! grep -q '^bool susfs_is_current_ksu_domain(void)' "$KERNEL_ROOT/common/fs/susfs.c"; then
+          cat >> "$KERNEL_ROOT/common/fs/susfs.c" <<'SUSFSNEXTSHIM'
+
+/* KernelSU-Next built-in compatibility shim for SUSFS proc hide build */
+#ifdef CONFIG_KSU_SUSFS
+extern bool is_ksu_domain(void);
+bool susfs_is_current_ksu_domain(void)
+{
+	return is_ksu_domain();
+}
+#endif
+SUSFSNEXTSHIM
+        fi
         ;;
     esac
     ;;
