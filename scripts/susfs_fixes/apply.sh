@@ -33,6 +33,42 @@ case "$KSU_VARIANT" in
   "Official")
     cd ./KernelSU
     cp "$SUSFS4KSU"/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch ./
+    # 新版 KernelSU 把 my_sel_open_handle_status 里的 orig 调用提前并加了 early return，
+    # 而 10_enable_susfs_for_ksu.patch 的 hunk 6 会整段删除该函数。若检测到新版写法，
+    # 先临时恢复成补丁期望的旧写法，避免 hunk 6 冲突（补丁应用后该函数会被移除）。
+    python3 - <<'KSU_SELINUX_HIDE_COMPAT'
+from pathlib import Path
+import re
+
+p = Path("kernel/feature/selinux_hide.c")
+if p.exists():
+    s = p.read_text(encoding="utf-8", errors="ignore")
+    old_expected = """static int my_sel_open_handle_status(struct inode *inode, struct file *filp)
+{
+    if (likely(current_uid().val >= 10000 && ksu_selinux_hide_enabled)) {
+        void *data = fake_status;
+        if (data) {
+            filp->private_data = data;
+            return 0;
+        }
+    }
+
+    int ret = orig_sel_open_handle_status(inode, filp);
+    if (static_branch_unlikely(&fake_status_initialize_key) && !ret && !fake_status) {
+        initialize_fake_status();
+    }
+    return ret;
+}
+"""
+    pat = re.compile(
+        r"static int my_sel_open_handle_status\(struct inode \*inode, struct file \*filp\)\n\{.*?\n\}\n",
+        re.S,
+    )
+    m = pat.search(s)
+    if m and m.group(0) != old_expected and "int ret = orig_sel_open_handle_status(inode, filp);" in m.group(0):
+        p.write_text(s[: m.start()] + old_expected + s[m.end() :], encoding="utf-8")
+        print("适配 selinux_hide.c 新版函数顺序以便应用 10_enable_susfs_for_ksu.patch")
+KSU_SELINUX_HIDE_COMPAT
     patch -p1 --forward < 10_enable_susfs_for_ksu.patch || true
 
     cd ..
