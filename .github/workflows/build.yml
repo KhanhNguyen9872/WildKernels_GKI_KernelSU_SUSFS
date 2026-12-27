@@ -1555,6 +1555,15 @@ jobs:
             fi
           fi
 
+          # SukiSU 6.12: Kconfig không select KALLSYMS (khác BakaSU) nên fragment trim
+          # làm rơi KALLSYMS_ALL khỏi savedefconfig; bật tường minh để bazel config khớp.
+          if [[ "${{ inputs.ksu_variant }}" == "SukiSU" && "${{ inputs.kernel_version }}" == "6.12" ]]; then
+            {
+              echo "CONFIG_KALLSYMS=y"
+              echo "CONFIG_KALLSYMS_ALL=y"
+            } >> "$DEFCONFIG"
+          fi
+
           sed -i 's/check_defconfig//' ./common/build.config.gki
 
       - name: 添加 SUSFS 配置
