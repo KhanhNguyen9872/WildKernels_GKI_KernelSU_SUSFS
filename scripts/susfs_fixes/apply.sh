@@ -488,3 +488,10 @@ if [[ "$ANDROID_VERSION" == "android16" && "$KERNEL_VERSION" == "6.12" ]]; then
     echo "已修复 setuid_hook.c 重复定义问题"
   fi
 fi
+
+# Built-in /proc/susfs_hide_modules (hide module from /proc/modules,
+# /proc/kallsyms, /sys/module and hide the node itself) for GKI 6.1 BakaSU.
+if [[ "$ANDROID_VERSION" == "android14" && "$KERNEL_VERSION" == "6.1" && "$KSU_VARIANT" == "BakaSU" ]]; then
+  echo "应用内置 SUSFS proc hide (/proc/susfs_hide_modules)..."
+  python3 "$(cd "$(dirname "$0")" && pwd)/susfs_proc_hide.py" "$KERNEL_ROOT/common"
+fi
